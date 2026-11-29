@@ -483,7 +483,8 @@ struct SupportingIDScanUIKitView: UIViewControllerRepresentable {
                 templatesByCountry: templatesByCountry,
                 language: FlowEnvironmentalConditionsObject.shared.get()!.extractedDataLanguage,
                 stepId: stepId,
-                enableSupportingDocument: true
+                enableSupportingDocument: true,
+                faceActiveDocumentLiveness:flowController?.getCurrentStep()?.stepDefinition?.customization.activeDocumentLiveness ?? false
             ) else {
                 assertionFailure("startScanID returned nil (sdk instance or config missing)")
                 return

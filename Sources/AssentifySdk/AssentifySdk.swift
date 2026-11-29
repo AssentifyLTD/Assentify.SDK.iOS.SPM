@@ -165,7 +165,7 @@ public class AssentifySdk {
     }
  
     
-    public func startScanPassport(scanPassportDelegate:ScanPassportDelegate,language: String = Language.NON,stepId: Int? = nil,enableSupportingDocument:Bool = false)->ScanPassport?{
+    public func startScanPassport(scanPassportDelegate:ScanPassportDelegate,language: String = Language.NON,stepId: Int? = nil,enableSupportingDocument:Bool = false,faceActiveDocumentLiveness:Bool = false)->ScanPassport?{
         if(isKeyValid){
             let scanPassport = ScanPassport(
                 configModel:self.configModel,
@@ -176,7 +176,7 @@ public class AssentifySdk {
                 isManual: self.isManual()
                 
             )
-            scanPassport.setStepId(stepId,enableSupportingDocument)
+            scanPassport.setStepId(stepId,enableSupportingDocument,faceActiveDocumentLiveness)
             return scanPassport;
             
         }else{
@@ -245,7 +245,7 @@ public class AssentifySdk {
     }
     
     
-    public func startScanID(scanIDCardDelegate:ScanIDCardDelegate, templatesByCountry:TemplatesByCountry,language: String = Language.NON,stepId: Int? = nil,enableSupportingDocument:Bool = false)->ScanIDCard?{
+    public func startScanID(scanIDCardDelegate:ScanIDCardDelegate, templatesByCountry:TemplatesByCountry,language: String = Language.NON,stepId: Int? = nil,enableSupportingDocument:Bool = false,faceActiveDocumentLiveness:Bool = false)->ScanIDCard?{
         if(isKeyValid){
             scanID = ScanIDCard(
                 configModel:self.configModel,
@@ -257,7 +257,7 @@ public class AssentifySdk {
                 isManual: self.isManual()
                 
             )
-            scanID!.setStepId(stepId,enableSupportingDocument)
+            scanID!.setStepId(stepId,enableSupportingDocument,faceActiveDocumentLiveness)
             return scanID;
             
         }else{

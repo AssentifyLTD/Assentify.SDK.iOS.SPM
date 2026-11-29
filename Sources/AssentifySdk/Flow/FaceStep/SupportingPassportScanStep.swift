@@ -424,7 +424,9 @@ struct SupportingPassportScanUIKitView: UIViewControllerRepresentable {
                 scanPassportDelegate: delegate,
                 language: FlowEnvironmentalConditionsObject.shared.get()!.extractedDataLanguage,
                 stepId: stepId,
-                enableSupportingDocument: true
+                enableSupportingDocument: true,
+                faceActiveDocumentLiveness:flowController?.getCurrentStep()?.stepDefinition?.customization.activeDocumentLiveness ?? false
+
             ) else {
                 assertionFailure("startScanPassport returned nil (sdk instance or config missing)")
                 return
