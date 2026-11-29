@@ -65,6 +65,10 @@ AssentifySdk pulls in the following packages automatically via SPM:
 
 ## Versions
 
+***1.0.0-Beta.43***
+1. *Supporting Document Liveness*
+
+
 ***1.0.0-Beta.42***
 1. *NFC Report Error*
 

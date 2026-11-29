@@ -268,11 +268,11 @@ public class ScanIDCard :UIViewController, CameraSetupDelegate , RemoteProcessin
         fatalError("init(coder:) has not been implemented")
     }
     
-    func setStepId(_ stepId: Int?,_ enableSupportingDocument:Bool ) {
+    func setStepId(_ stepId: Int?,_ enableSupportingDocument:Bool ,_ faceActiveDocumentLiveness: Bool) {
         if(enableSupportingDocument){
             self.stepId = nil
             performLivenessDocument = true
-            activeDocumentLiveness = true
+            activeDocumentLiveness = faceActiveDocumentLiveness
             processMrz = true
             storeCapturedDocument = true
             saveCapturedVideoID = true
