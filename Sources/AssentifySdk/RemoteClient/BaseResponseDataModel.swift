@@ -50,7 +50,7 @@ public func dictionaryToString(_ dictionary: [String: Any]) -> String? {
     }
 }
 
-func getImageUrlFromBaseResponseDataModel(jsonString: String?) -> String {
+public func getImageUrlFromBaseResponseDataModel(jsonString: String?) -> String {
     
     guard
         let jsonString = jsonString,

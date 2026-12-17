@@ -602,13 +602,18 @@ public class ScanIDCard :UIViewController, CameraSetupDelegate , RemoteProcessin
             switch result {
             case .success(let model):
                 self.onMessageReceived(eventName: model?.destinationEndpoint ?? "",remoteProcessingModel: model!)
-            case .failure(_):
-                self.onMessageReceived(eventName: HubConnectionTargets.ON_ERROR ,remoteProcessingModel: RemoteProcessingModel(
-                    destinationEndpoint: HubConnectionTargets.ON_ERROR,
-                    response: "",
-                    error: EventsErrorMessages.OnErrorMessage,
-                    success: false,
-                 ))
+            case .failure(let error):
+                   // {"ImageUrl": "<url>"} when the server failed and the image was uploaded, otherwise ""
+                   let response = (error as NSError).userInfo[RemoteProcessing.imageUrlResponseKey] as? String ?? ""
+                   self.start = true
+                   self.onMessageReceived(
+                       eventName: HubConnectionTargets.ON_ERROR,
+                       remoteProcessingModel: RemoteProcessingModel(
+                           destinationEndpoint: HubConnectionTargets.ON_ERROR,
+                           response: response,
+                           error: EventsErrorMessages.OnErrorMessage,
+                           success: false
+                       ))
             }
         }
     }
@@ -678,56 +683,93 @@ public class ScanIDCard :UIViewController, CameraSetupDelegate , RemoteProcessin
 
             if eventName == HubConnectionTargets.ON_COMPLETE {
                 self.start = false
-                let iDExtractedModel = IDExtractedModel.fromJsonString(responseString:remoteProcessingModel.response!,transformedProperties: [:]);
-                self.iDResponseModel = IDResponseModel(
+
+                // Shared retry helper
+                func retry(_ message: String) {
+                    self.retryCount = self.retryCount + 1
+                    remoteProcessingModel.error = message
+                    self.scanIDCardDelegate?.onRetry(dataModel: remoteProcessingModel)
+                    self.start = true
+                }
+
+                // 1. Missing response → retry instead of crashing on `response!`
+                guard let responseString = remoteProcessingModel.response,
+                      !responseString.isEmpty else {
+                    self.log("IdBarcode: empty response -> onRetry")
+                    retry(EventsErrorMessages.OnRetryCardMessage)
+                    return
+                }
+
+                // 2. Parsing failed → retry
+                //    (if fromJsonString throws, write: try? IDExtractedModel.fromJsonString(...))
+                guard let iDExtractedModel = IDExtractedModel.fromJsonString(
+                        responseString: responseString,
+                        transformedProperties: [:]) else {
+                    self.log("IdBarcode: could not parse response -> onRetry")
+                    retry(EventsErrorMessages.OnRetryCardMessage)
+                    return
+                }
+
+                let responseModel = IDResponseModel(
                     destinationEndpoint: remoteProcessingModel.destinationEndpoint,
                     iDExtractedModel: iDExtractedModel,
                     error: remoteProcessingModel.error,
                     success: remoteProcessingModel.success
                 )
-                
+                self.iDResponseModel = responseModel
+
                 // the ID number check, when the side that just passed is the civil ID front
                 if self.sentKind == ScanIDCard.KIND_ID_FRONT {
-                    let number = ScanIDCard.documentNumberOf(iDExtractedModel?.outputProperties)
-                    if number == nil {
-                        self.log("IdBarcode: front done: no document number in the answer (not checked)")
-                    } else if let back = self.backNumber, !ScanIDCard.sameIdNumber(back, number!) {
-                        // the back came first and its barcode holds another number: scan the front again
-                        self.log("IdBarcode: front REJECTED: document number \(number!) is not the back's barcode number \(back) -> onRetry")
-                        self.frontNumber = nil
-                        self.retryCount += 1
-                        self.start = false                          // the retry button starts the side again
-                        self.pendingReset = true
-                        remoteProcessingModel.error = EventsErrorMessages.OnRetryCardMessage
-                        self.scanIDCardDelegate?.onRetry(dataModel: remoteProcessingModel)
-                        return
+                    if let number = ScanIDCard.documentNumberOf(iDExtractedModel.outputProperties) {
+                        if let back = self.backNumber, !ScanIDCard.sameIdNumber(back, number) {
+                            // the back came first and its barcode holds another number: scan the front again
+                            self.log("IdBarcode: front REJECTED: document number \(number) is not the back's barcode number \(back) -> onRetry")
+                            self.frontNumber = nil
+                            self.retryCount += 1
+                            self.start = false                          // the retry button starts the side again
+                            self.pendingReset = true
+                            remoteProcessingModel.error = EventsErrorMessages.OnRetryCardMessage
+                            self.scanIDCardDelegate?.onRetry(dataModel: remoteProcessingModel)
+                            return
+                        } else {
+                            self.frontNumber = number                   // kept for the back (or already matches it)
+                            self.log("IdBarcode: front done: document number \(number)"
+                                     + (self.backNumber != nil ? " = the back's barcode number" : " (the back is checked against it)"))
+                        }
                     } else {
-                        self.frontNumber = number                   // kept for the back (or already matches it)
-                        self.log("IdBarcode: front done: document number \(number!)"
-                                 + (self.backNumber != nil ? " = the back's barcode number" : " (the back is checked against it)"))
+                        self.log("IdBarcode: front done: no document number in the answer (not checked)")
                     }
                 }
-                
-                if iDExtractedModel?.barcodeOcrChecked == true && iDExtractedModel?.barcodeOcrMismatch == true {
-                    self.retryCount = self.retryCount + 1;
-                    remoteProcessingModel.error = EventsErrorMessages.OnBarcodeMismatchMessage
-                    self.scanIDCardDelegate?.onRetry(dataModel:remoteProcessingModel )
-                    self.start = true
-                }else{
-                    if(self.language == Language.NON){
-                        self.scanIDCardDelegate?.onComplete(dataModel:self.iDResponseModel!,isFrontPage: self.isFrontPage(),isLastPage: self.isLastPage,classifiedTemplate: self.classifiedTemplate )
-                        self.start = false
-                    }else{
-                        let transformed = LanguageTransformation(apiKey: self.apiKey,languageTransformationDelegate: self)
-                           transformed.languageTransformation(
-                               langauge: self.language!,
-                               transformationModel: preparePropertiesToTranslate(language: self.language!, properties: iDExtractedModel?.outputProperties)
-                           )
-                    }
+
+                if iDExtractedModel.barcodeOcrChecked == true && iDExtractedModel.barcodeOcrMismatch == true {
+                    retry(EventsErrorMessages.OnBarcodeMismatchMessage)
+                    return
                 }
-                
-               
-                
+
+                // 3. No language set (was `self.language!`) → treat as no translation
+                guard let language = self.language, language != Language.NON else {
+                    self.scanIDCardDelegate?.onComplete(
+                        dataModel: responseModel,                       // was self.iDResponseModel!
+                        isFrontPage: self.isFrontPage(),
+                        isLastPage: self.isLastPage,
+                        classifiedTemplate: self.classifiedTemplate
+                    )
+                    self.start = false
+                    return
+                }
+
+                // 4. No properties to translate → retry
+                guard let outputProperties = iDExtractedModel.outputProperties else {
+                    self.log("IdBarcode: no output properties to translate -> onRetry")
+                    retry(EventsErrorMessages.OnRetryCardMessage)
+                    return
+                }
+
+                let transformed = LanguageTransformation(apiKey: self.apiKey, languageTransformationDelegate: self)
+                transformed.languageTransformation(
+                    langauge: language,
+                    transformationModel: preparePropertiesToTranslate(language: language, properties: outputProperties)
+                )
             }  else if eventName == HubConnectionTargets.ON_RETRY{
                 self.retryCount = self.retryCount + 1;
                 remoteProcessingModel.error = EventsErrorMessages.OnRetryCardMessage

@@ -65,6 +65,9 @@ AssentifySdk pulls in the following packages automatically via SPM:
 
 ## Versions
 
+***1.0.0-Beta.44***
+1. *Improvements*
+
 ***1.0.0-Beta.43***
 1. *Supporting Document Liveness*
 

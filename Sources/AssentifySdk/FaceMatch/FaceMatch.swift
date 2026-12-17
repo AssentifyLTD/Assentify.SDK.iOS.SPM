@@ -34,6 +34,8 @@ public class FaceMatch: UIViewController, CameraSetupDelegate, RemoteProcessingD
     private var performLivenessFace: Bool?
     private var performPassiveLivenessFace: Bool?
     private var performPassiveLivenessFaceChanged: Bool? = false
+    /// Passive liveness value from the step config, restored after a timeout.
+    private var originalPerformPassiveLivenessFace: Bool?
     private var saveCapturedVideoFace: Bool?
     private var storeImageStream: Bool?
     private var secondImage: String?
@@ -82,6 +84,21 @@ public class FaceMatch: UIViewController, CameraSetupDelegate, RemoteProcessingD
     /// Incremented each time a new active liveness session starts.
     /// Delayed callbacks from an older session compare against it and bail out.
     private var liveSessionId = 0
+
+    // MARK: - Active liveness timeout (30 s)
+
+    private let activeLivenessTimeout: TimeInterval = 30.0
+    /// Pending timeout. Only read/written on the main thread.
+    private var activeLivenessTimeoutWorkItem: DispatchWorkItem?
+    private var activeLivenessTimeoutArmed = false
+    private var timeoutUploadInFlight = false
+
+    /// Good frames collected while `start == true` (deep copies). Main thread only.
+    private var highQualityBuffers: [CVPixelBuffer] = []
+    private let highQualityBuffersLimit = 12
+    private var highQualityFrameCounter = 0
+    /// Middle frame of highQualityBuffers, kept even after the list is cleared. Main thread only.
+    private var lastFaceBuffer: CVPixelBuffer?
 
     // MARK: - Init
 
@@ -137,6 +154,9 @@ public class FaceMatch: UIViewController, CameraSetupDelegate, RemoteProcessingD
             }
         }
 
+        if originalPerformPassiveLivenessFace == nil {
+            originalPerformPassiveLivenessFace = performPassiveLivenessFace
+        }
         localLivenessLimit = (self.performPassiveLivenessFace ?? false) ? 12 : 0
     }
 
@@ -188,6 +208,15 @@ public class FaceMatch: UIViewController, CameraSetupDelegate, RemoteProcessingD
     public override var preferredInterfaceOrientationForPresentation: UIInterfaceOrientation { .portrait }
     public override var shouldAutorotate: Bool { false }
 
+    public override func viewWillDisappear(_ animated: Bool) {
+        super.viewWillDisappear(animated)
+        cancelActiveLivenessTimeout()
+    }
+
+    deinit {
+        activeLivenessTimeoutWorkItem?.cancel()
+    }
+
     // MARK: - Helpers
 
     private func runOnMain(_ block: @escaping () -> Void) {
@@ -222,6 +251,16 @@ public class FaceMatch: UIViewController, CameraSetupDelegate, RemoteProcessingD
                 self.clearLiveUi()
                 self.errorLiveView?.removeFromSuperview()
                 self.successLiveView?.removeFromSuperview()
+            }
+        }
+
+        // Arm the 30 s timeout on the first frame of an active liveness session
+        // (from the beginning, or after the switch to active liveness).
+        runOnMain {
+            if self.isActiveLivenessRunning(),
+               !self.activeLivenessTimeoutArmed,
+               !self.timeoutUploadInFlight {
+                self.startActiveLivenessTimeout()
             }
         }
 
@@ -275,6 +314,23 @@ public class FaceMatch: UIViewController, CameraSetupDelegate, RemoteProcessingD
                 DispatchQueue.main.async {
                     self.livenessCheckArray.append(copiedBuffer)
                 }
+            }
+        }
+    }
+
+    /// Keeps a deep copy of a good frame and updates lastFaceBuffer = middle frame.
+    private func captureHighQualityFrame(_ pixelBuffer: CVPixelBuffer) {
+        highQualityFrameCounter += 1
+        guard highQualityFrameCounter % processEveryNFrames == 0 else { return }
+        DispatchQueue.global(qos: .background).async { [weak self] in
+            guard let self = self, let copy = copyPixelBuffer(pixelBuffer) else { return }
+            DispatchQueue.main.async {
+                guard self.start else { return }
+                self.highQualityBuffers.append(copy)
+                if self.highQualityBuffers.count > self.highQualityBuffersLimit {
+                    self.highQualityBuffers.removeFirst()
+                }
+                self.lastFaceBuffer = self.highQualityBuffers[self.highQualityBuffers.count / 2]
             }
         }
     }
@@ -418,6 +474,9 @@ public class FaceMatch: UIViewController, CameraSetupDelegate, RemoteProcessingD
                     appendLivenessFrame(pixelBuffer)
                 }
             }
+            if self.start {
+                captureHighQualityFrame(pixelBuffer)
+            }
             if environmentalConditions!.enableGuide && self.areAllEventsDone() {
                 DispatchQueue.main.async { self.showGuide(color: ConstantsValues.DetectColor) }
             }
@@ -426,6 +485,9 @@ public class FaceMatch: UIViewController, CameraSetupDelegate, RemoteProcessingD
             sendingFlags.removeAll()
             sendingFlagsZoom.removeAll()
             livenessCheckArray.removeAll()
+            if self.start {
+                DispatchQueue.main.async { self.highQualityBuffers.removeAll() }
+            }
             if environmentalConditions!.enableGuide && self.areAllEventsDone() {
                 DispatchQueue.main.async { self.showGuide(color: self.environmentalConditions!.HoldHandColor) }
             }
@@ -558,19 +620,29 @@ public class FaceMatch: UIViewController, CameraSetupDelegate, RemoteProcessingD
                 } else {
                     self.reportError()
                 }
-            case .failure(_):
-                self.reportError()
+            case .failure(let error):
+                    // {"ImageUrl": "<url>"} when the server failed and the image was uploaded, otherwise ""
+                    let response = (error as NSError).userInfo[RemoteProcessing.imageUrlResponseKey] as? String ?? ""
+                    self.start = true
+                    self.onMessageReceived(
+                        eventName: HubConnectionTargets.ON_ERROR,
+                        remoteProcessingModel: RemoteProcessingModel(
+                            destinationEndpoint: HubConnectionTargets.ON_ERROR,
+                            response: response,
+                            error: EventsErrorMessages.OnErrorMessage,
+                            success: false
+                        ))
             }
         }
     }
 
-    private func reportError() {
+    private func reportError(response: String = "") {
         DispatchQueue.main.async { self.start = true }
         self.onMessageReceived(
             eventName: HubConnectionTargets.ON_ERROR,
             remoteProcessingModel: RemoteProcessingModel(
                 destinationEndpoint: HubConnectionTargets.ON_ERROR,
-                response: "",
+                response: response,
                 error: EventsErrorMessages.OnErrorMessage,
                 success: false))
     }
@@ -585,15 +657,37 @@ public class FaceMatch: UIViewController, CameraSetupDelegate, RemoteProcessingD
             self.livenessCheckArray.removeAll()
 
             if eventName == HubConnectionTargets.ON_COMPLETE {
-                let faceExtractedModel = FaceExtractedModel.fromJsonString(responseString: remoteProcessingModel.response!)
+                self.cancelActiveLivenessTimeout()
+
+                // Shared retry helper
+                func retry(_ message: String) {
+                    remoteProcessingModel.error = message
+                    self.faceMatchDelegate?.onRetry(dataModel: remoteProcessingModel)
+                    self.start = true
+                }
+
+                // 1. Missing response → retry instead of crashing on `response!`
+                guard let responseString = remoteProcessingModel.response,
+                      !responseString.isEmpty else {
+                    retry(EventsErrorMessages.OnRetryFaceMessage)
+                    return
+                }
+
+                // 2. Parsing failed → retry
+                //    (if fromJsonString throws, write: try? FaceExtractedModel.fromJsonString(...))
+                guard let faceExtractedModel = FaceExtractedModel.fromJsonString(responseString: responseString) else {
+                    retry(EventsErrorMessages.OnRetryFaceMessage)
+                    return
+                }
+
                 let faceResponseModel = FaceResponseModel(
                     destinationEndpoint: remoteProcessingModel.destinationEndpoint,
                     faceExtractedModel: faceExtractedModel,
                     error: remoteProcessingModel.error,
-                    success: remoteProcessingModel.success)
+                    success: remoteProcessingModel.success
+                )
                 self.faceMatchDelegate?.onComplete(dataModel: faceResponseModel)
                 self.start = false
-
             } else if eventName == HubConnectionTargets.ON_RETRY {
                 self.start = true
                 remoteProcessingModel.error = EventsErrorMessages.OnRetryFaceMessage
@@ -673,6 +767,9 @@ public class FaceMatch: UIViewController, CameraSetupDelegate, RemoteProcessingD
         self.successLiveView?.removeFromSuperview(); self.successLiveView = nil
 
         self.fillCompletionMap()
+
+        // Active liveness just switched on: a fresh 30 s timeout is armed on the next frame.
+        self.cancelActiveLivenessTimeout()
     }
 
     func onVideCreated(videoBase64: String) {
@@ -769,6 +866,8 @@ public class FaceMatch: UIViewController, CameraSetupDelegate, RemoteProcessingD
         self.successLiveView = nil
 
         if areAllEventsDone() {
+            // All moves completed in time: no timeout needed
+            cancelActiveLivenessTimeout()
             start = true
             if self.environmentalConditions!.enableGuide {
                 self.showGuide(color: self.environmentalConditions!.HoldHandColor)
@@ -794,6 +893,11 @@ public class FaceMatch: UIViewController, CameraSetupDelegate, RemoteProcessingD
         self.successLiveView?.removeFromSuperview()
         self.successLiveView = nil
         self.errorLiveView = self.guide.showErrorLiveCheck(view: self.view)
+
+        // Wrong move: give the user a fresh 30 s
+        if !self.timeoutUploadInFlight {
+            self.startActiveLivenessTimeout()
+        }
 
         DispatchQueue.main.asyncAfter(deadline: .now() + 3.0) { [weak self] in
             guard let self = self else { return }
@@ -839,10 +943,179 @@ public class FaceMatch: UIViewController, CameraSetupDelegate, RemoteProcessingD
         }
     }
 
+    // MARK: - Active liveness timeout (30 s) -> upload last face -> onRetry(ImageUrl)
+
+    private func isActiveLivenessRunning() -> Bool {
+        return !self.isManual
+            && self.isActiveLivenessConfigured()
+            && !self.eventCompletionList.isEmpty
+            && !self.areAllEventsDone()
+    }
+
+    /// Main thread only. (Re)starts the 30 s countdown from zero.
+    private func startActiveLivenessTimeout() {
+        activeLivenessTimeoutWorkItem?.cancel()
+        let item = DispatchWorkItem { [weak self] in
+            self?.onActiveLivenessTimeout()
+        }
+        activeLivenessTimeoutWorkItem = item
+        activeLivenessTimeoutArmed = true
+        DispatchQueue.main.asyncAfter(deadline: .now() + activeLivenessTimeout, execute: item)
+    }
+
+    /// Main thread only.
+    private func cancelActiveLivenessTimeout() {
+        activeLivenessTimeoutWorkItem?.cancel()
+        activeLivenessTimeoutWorkItem = nil
+        activeLivenessTimeoutArmed = false
+    }
+
+    /// Runs on the main thread after 30 s of unfinished active liveness.
+    private func onActiveLivenessTimeout() {
+        activeLivenessTimeoutWorkItem = nil
+        guard self.isActiveLivenessRunning(), !self.timeoutUploadInFlight else {
+            activeLivenessTimeoutArmed = false
+            return
+        }
+        self.timeoutUploadInFlight = true
+
+        guard let buffer = self.lastFaceBuffer else {
+            // No good frame was captured: retry without an image
+            deliverTimeoutRetry(imageUrl: nil)
+            return
+        }
+
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            guard let self = self else { return }
+            guard let imageData = convertPixelToDataImage(pixelBuffer: buffer), !imageData.isEmpty else {
+                self.deliverTimeoutRetry(imageUrl: nil)
+                return
+            }
+            self.uploadTimeoutFaceImage(imageData) { url in
+                self.deliverTimeoutRetry(imageUrl: url)
+            }
+        }
+    }
+
+    /// Uploads the face to blob storage and returns its url (or nil).
+    private func uploadTimeoutFaceImage(_ imageData: Data, completion: @escaping (String?) -> Void) {
+        guard let config = self.configModel else { completion(nil); return }
+
+        let fileName = "face_\(Int(Date().timeIntervalSince1970 * 1000)).jpg"
+        let fullPath = "\(config.tenantIdentifier)/\(config.blockIdentifier)/\(config.instanceId)/\(fileName)"
+        guard let encodedPath = fullPath.addingPercentEncoding(withAllowedCharacters: .urlHostAllowed),
+              let url = URL(string: "\(BaseUrls.blobUrl)v2/Document/UploadFile/userfiles/\(encodedPath)?skipValidator=true")
+        else {
+            completion(nil)
+            return
+        }
+
+        let boundary = "Boundary-\(UUID().uuidString)"
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        request.setValue(self.apiKey, forHTTPHeaderField: "X-Api-Key")
+        request.setValue(config.tenantIdentifier, forHTTPHeaderField: "x-tenant-identifier")
+        request.setValue(config.blockIdentifier, forHTTPHeaderField: "x-block-identifier")
+        request.setValue(config.instanceId, forHTTPHeaderField: "x-instance-id")
+        request.setValue("text/plain", forHTTPHeaderField: "accept")
+        request.setValue("multipart/form-data; boundary=\(boundary)", forHTTPHeaderField: "Content-Type")
+
+        var body = Data()
+        body.append("--\(boundary)\r\n".data(using: .utf8)!)
+        body.append("Content-Disposition: form-data; name=\"asset\"; filename=\"\(fileName)\"\r\n".data(using: .utf8)!)
+        body.append("Content-Type: image/jpeg\r\n\r\n".data(using: .utf8)!)
+        body.append(imageData)
+        body.append("\r\n".data(using: .utf8)!)
+        body.append("--\(boundary)--\r\n".data(using: .utf8)!)
+        request.httpBody = body
+
+        BlobSession.shared.dataTask(with: request) { data, response, error in
+            guard error == nil,
+                  let http = response as? HTTPURLResponse,
+                  (200...299).contains(http.statusCode),
+                  let data = data, !data.isEmpty,
+                  let dict = (try? JSONSerialization.jsonObject(with: data, options: [.fragmentsAllowed])) as? [String: Any],
+                  let uploadedUrl = dict["url"] as? String
+            else {
+                completion(nil)
+                return
+            }
+            completion(uploadedUrl)
+        }.resume()
+    }
+
+    /// Sends onRetry with {"ImageUrl": "<url>"} on the main thread.
+    private func deliverTimeoutRetry(imageUrl: String?) {
+        DispatchQueue.main.async {
+            self.timeoutUploadInFlight = false
+
+            var responseJson = "{\"ImageUrl\":\"\"}"
+            if let data = try? JSONSerialization.data(withJSONObject: ["ImageUrl": imageUrl ?? ""]),
+               let json = String(data: data, encoding: .utf8) {
+                responseJson = json
+            }
+
+            // Back to the normal server flow (capture -> send -> onLivenessUpdate ...)
+            self.stopLocalActiveLiveness()
+
+            self.faceMatchDelegate?.onRetry(dataModel: RemoteProcessingModel(
+                destinationEndpoint: HubConnectionTargets.ON_ERROR,
+                response: responseJson,
+                error: EventsErrorMessages.OnErrorMessage,
+                success: false))
+        }
+    }
+
+    /// Turns local active liveness off and restores the original passive flow, so the
+    /// next capture goes to the server and ON_LIVENESS_UPDATE / ON_RETRY / ON_COMPLETE
+    /// drive everything again. Main thread only.
+    private func stopLocalActiveLiveness() {
+        // timers: bumping the session id makes the pending asyncAfter blocks in
+        // resetActiveLive() / successActiveLive() bail out
+        cancelActiveLivenessTimeout()
+        liveSessionId += 1
+
+        // active liveness off
+        performLivenessFace = false
+        canCheckLive = true
+        eventCompletionList.removeAll()          // areAllEventsDone() == true, no re-arm
+        activeLiveMove?.removeFromSuperview(); activeLiveMove = nil
+        errorLiveView?.removeFromSuperview(); errorLiveView = nil
+        successLiveView?.removeFromSuperview(); successLiveView = nil
+        faceMatchDelegate?.onCurrentLiveMoveChange?(activeLiveEvents: ActiveLiveEvents.GOOD)
+
+        // passive liveness back to the step config
+        performPassiveLivenessFaceChanged = false
+        imageDuringActiveLiveness = nil
+        performPassiveLivenessFace = originalPerformPassiveLivenessFace ?? false
+        localLivenessLimit = (performPassiveLivenessFace ?? false) ? 12 : 0
+
+        // counters
+        livnessRetryCount = 0
+
+        // fresh capture
+        highQualityBuffers.removeAll()
+        lastFaceBuffer = nil
+        livenessCheckArray.removeAll()
+        motionRectF.removeAll()
+        sendingFlags.removeAll()
+        sendingFlagsZoom.removeAll()
+        faceEvent = FaceEvents.NO_DETECT
+        countdownLabel?.removeFromSuperview()
+        countdownTimer?.invalidate()
+        isCountDownStarted = true
+        start = true
+
+        if environmentalConditions?.enableGuide == true {
+            showGuide(color: environmentalConditions!.HoldHandColor)
+        }
+    }
+
     // MARK: - Public
 
     public func stopScanning() {
         DispatchQueue.main.async {
+            self.cancelActiveLivenessTimeout()
             self.audioPlayer.stopAudio()
         }
         self.previewView.stopSession()

@@ -34,6 +34,97 @@ class RemoteProcessing {
     ]
     
     
+
+    /// userInfo key on the failure NSError that holds {"ImageUrl": "..."}
+    static let imageUrlResponseKey = "response"
+
+
+    // ---------------------------------------------------------------------------
+    // 2) Upload the face image to blob storage, returns the url (or nil)
+    // ---------------------------------------------------------------------------
+    private func uploadImage(
+        _ imageData: Data,
+        config: ConfigModel,
+        completion: @escaping (String?) -> Void
+    ) {
+        let fileName = "face_\(Int(Date().timeIntervalSince1970 * 1000)).jpg"
+        let fullPath = "\(config.tenantIdentifier)/\(config.blockIdentifier)/\(config.instanceId)/\(fileName)"
+        guard let encodedPath = fullPath.addingPercentEncoding(withAllowedCharacters: .urlHostAllowed),
+              let url = URL(string: "\(BaseUrls.blobUrl)v2/Document/UploadFile/userfiles/\(encodedPath)?skipValidator=true")
+        else {
+            completion(nil)
+            return
+        }
+
+        let boundary = "Boundary-\(UUID().uuidString)"
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        request.setValue(ApiKeyObject.shared.get(), forHTTPHeaderField: "X-Api-Key")
+        request.setValue(config.tenantIdentifier, forHTTPHeaderField: "x-tenant-identifier")
+        request.setValue(config.blockIdentifier, forHTTPHeaderField: "x-block-identifier")
+        request.setValue(config.instanceId, forHTTPHeaderField: "x-instance-id")
+        request.setValue("text/plain", forHTTPHeaderField: "accept")
+        request.setValue("multipart/form-data; boundary=\(boundary)", forHTTPHeaderField: "Content-Type")
+
+        var body = Data()
+        body.append("--\(boundary)\r\n".data(using: .utf8)!)
+        body.append("Content-Disposition: form-data; name=\"asset\"; filename=\"\(fileName)\"\r\n".data(using: .utf8)!)
+        body.append("Content-Type: image/jpeg\r\n\r\n".data(using: .utf8)!)
+        body.append(imageData)
+        body.append("\r\n".data(using: .utf8)!)
+        body.append("--\(boundary)--\r\n".data(using: .utf8)!)
+        request.httpBody = body
+
+        BlobSession.shared.dataTask(with: request) { data, response, error in
+            guard error == nil,
+                  let http = response as? HTTPURLResponse,
+                  (200...299).contains(http.statusCode),
+                  let data = data, !data.isEmpty,
+                  let dict = (try? JSONSerialization.jsonObject(with: data, options: [.fragmentsAllowed])) as? [String: Any],
+                  let uploadedUrl = dict["url"] as? String
+            else {
+                completion(nil)
+                return
+            }
+            completion(uploadedUrl)
+        }.resume()
+    }
+
+
+    // ---------------------------------------------------------------------------
+    // 3) {"ImageUrl": "<url>"}
+    // ---------------------------------------------------------------------------
+    private func imageUrlJson(_ url: String?) -> String {
+        guard let data = try? JSONSerialization.data(withJSONObject: ["ImageUrl": url ?? ""]),
+              let json = String(data: data, encoding: .utf8)
+        else { return "{\"ImageUrl\":\"\"}" }
+        return json
+    }
+
+
+    // ---------------------------------------------------------------------------
+    // 4) Upload the selfie, then fail with {"ImageUrl": "..."} in userInfo
+    // ---------------------------------------------------------------------------
+    private func failWithFaceUpload(
+        selfieImage: Data,
+        config: ConfigModel,
+        code: Int,
+        message: String,
+        completion: @escaping (BaseResult<RemoteProcessingModel?, Error>) -> Void
+    ) {
+        uploadImage(selfieImage, config: config) { url in
+            let error = NSError(
+                domain: "Processing",
+                code: code,
+                userInfo: [
+                    NSLocalizedDescriptionKey: message,
+                    "ImageUrl": url ?? "",
+                    RemoteProcessing.imageUrlResponseKey: self.imageUrlJson(url)
+                ]
+            )
+            DispatchQueue.main.async { completion(.failure(error)) }
+        }
+    }
      
     
          
@@ -118,21 +209,33 @@ class RemoteProcessing {
         let task = session.uploadTask(with: request, from: body) { data, response, error in
             session.finishTasksAndInvalidate()
 
+            // Network failure: upload the selfie and send its url
             if let error = error {
-                completion(.failure(error))
+                self.failWithFaceUpload(selfieImage: selfieImage,
+                                        config: appConfiguration,
+                                        code: (error as NSError).code,
+                                        message: error.localizedDescription,
+                                        completion: completion)
                 return
             }
 
             guard let httpResponse = response as? HTTPURLResponse else {
-                completion(.failure(NSError(domain: "Invalid response", code: 0, userInfo: nil)))
+                self.failWithFaceUpload(selfieImage: selfieImage,
+                                        config: appConfiguration,
+                                        code: 0,
+                                        message: "Invalid response",
+                                        completion: completion)
                 return
             }
 
+            // Server issue (404, 500, ...): upload the selfie and send its url
             guard (200...299).contains(httpResponse.statusCode) else {
                 let message = data.flatMap { String(data: $0, encoding: .utf8) } ?? ""
-                completion(.failure(NSError(domain: "Invalid response",
-                                            code: httpResponse.statusCode,
-                                            userInfo: [NSLocalizedDescriptionKey: message])))
+                self.failWithFaceUpload(selfieImage: selfieImage,
+                                        config: appConfiguration,
+                                        code: httpResponse.statusCode,
+                                        message: message,
+                                        completion: completion)
                 return
             }
 
@@ -329,27 +432,22 @@ class RemoteProcessing {
         retryCount: Int,
         tag: String,
         processCivilExtractQrCode: Bool,
-        templatesByCountry : [String] = [],
+        templatesByCountry: [String] = [],
         onProgress: ((Double) -> Void)? = nil,
         completion: @escaping (BaseResult<RemoteProcessingModel?, Error>) -> Void
-        
     ) {
-      
-        let traceIdentifier = UUID().uuidString
         let urlString = url
         guard let url = URL(string: urlString) else {
             completion(.failure(NSError(domain: "Invalid URL", code: 0, userInfo: nil)))
             return
         }
-        
+
         var request = URLRequest(url: url)
         request.httpMethod = "POST"
         request.timeoutInterval = 120
-        
-        
+
         if let stepId = stepIdString?.trimmingCharacters(in: .whitespacesAndNewlines),
            !stepId.isEmpty {
-            print("StepID \(stepId)")
             request.setValue(stepId, forHTTPHeaderField: "x-step-id")
         }
         request.setValue(appConfiguration.blockIdentifier, forHTTPHeaderField: "x-block-identifier")
@@ -358,18 +456,12 @@ class RemoteProcessing {
         request.setValue(appConfiguration.instanceHash, forHTTPHeaderField: "x-instance-hash")
         request.setValue(appConfiguration.instanceId, forHTTPHeaderField: "x-instance-id")
         request.setValue(appConfiguration.tenantIdentifier, forHTTPHeaderField: "x-tenant-identifier")
-        
-        
-        
-        
+
         let boundary = "Boundary-\(UUID().uuidString)"
         request.setValue("multipart/form-data; boundary=\(boundary)", forHTTPHeaderField: "Content-Type")
-        
-        
-        
-        
-        let tryNumber = retryCount+1;
-        var formData : [String: Any]  = [
+
+        let tryNumber = retryCount + 1
+        let formData: [String: Any] = [
             "tenantId": appConfiguration.tenantIdentifier,
             "blockId": appConfiguration.blockIdentifier,
             "instanceId": appConfiguration.instanceId,
@@ -377,26 +469,22 @@ class RemoteProcessing {
             "processMrz": String(processMrz),
             "DisableDataExtraction": "false",
             "storeImageStream": String(storeImageStream),
-            "isVideo":"false",
+            "isVideo": "false",
             "clipsPath": "clipsPath",
-            "isMobile":"true",
-            "checkForFace":  String(checkForFace),
+            "isMobile": "true",
+            "checkForFace": String(checkForFace),
             "callerConnectionId": connectionId,
             "saveCapturedVideo": String(saveCapturedVideo),
-            "storeCapturedDocument":String(storeCapturedDocument),
-            "TraceIdentifier":UUID().uuidString,
-            "IsManualCapture":String(isManualCapture),
-            "IsAutoCapture":String(isAutoCapture),
-            "TryNumber":String(tryNumber),
-            "Tag":tag,
-            "ProcessCivilExtractQrCode":String(processCivilExtractQrCode),
-            "RequireFaceExtraction":"false",
+            "storeCapturedDocument": String(storeCapturedDocument),
+            "TraceIdentifier": UUID().uuidString,
+            "IsManualCapture": String(isManualCapture),
+            "IsAutoCapture": String(isAutoCapture),
+            "TryNumber": String(tryNumber),
+            "Tag": tag,
+            "ProcessCivilExtractQrCode": String(processCivilExtractQrCode),
+            "RequireFaceExtraction": "false",
         ]
-        
-        
-        
-        
-        
+
         let body = createMultipartBody(
             parameters: formData,
             templateIds: templatesByCountry,
@@ -405,51 +493,65 @@ class RemoteProcessing {
             ],
             boundary: boundary
         )
-        
-        
+
         let delegate = UploadDelegate()
         delegate.onProgress = { progress in
-            onProgress!(progress)
-            
+            onProgress?(progress)
         }
         let session = URLSession(configuration: .default, delegate: delegate, delegateQueue: .main)
-        
+
         let task = session.uploadTask(with: request, from: body) { data, response, error in
             session.finishTasksAndInvalidate()
-            
-            guard let httpResponse = response as? HTTPURLResponse else {
-                completion(.failure(NSError(domain: "Invalid response", code: 0, userInfo: nil)))
+
+            // Network failure: upload the image and send its url
+            if let error = error {
+                self.failWithFaceUpload(selfieImage: image,
+                                        config: appConfiguration,
+                                        code: (error as NSError).code,
+                                        message: error.localizedDescription,
+                                        completion: completion)
                 return
             }
-            
-            
-            if(httpResponse.statusCode == 200){
-                guard let responseData = data else {
-                    completion(BaseResult.failure(NSError(domain: "No data", code: 0, userInfo: nil)))
-                    return
+
+            guard let httpResponse = response as? HTTPURLResponse else {
+                self.failWithFaceUpload(selfieImage: image,
+                                        config: appConfiguration,
+                                        code: 0,
+                                        message: "Invalid response",
+                                        completion: completion)
+                return
+            }
+
+            // Server issue (not 200): upload the image and send its url
+            guard httpResponse.statusCode == 200 else {
+                let message = data.flatMap { String(data: $0, encoding: .utf8) } ?? ""
+                self.failWithFaceUpload(selfieImage: image,
+                                        config: appConfiguration,
+                                        code: httpResponse.statusCode,
+                                        message: message,
+                                        completion: completion)
+                return
+            }
+
+            guard let responseData = data else {
+                completion(.failure(NSError(domain: "No data", code: 0, userInfo: nil)))
+                return
+            }
+
+            do {
+                if let dictionary = try JSONSerialization.jsonObject(with: responseData, options: []) as? [String: Any] {
+                    completion(.success(parseDataToRemoteProcessingModel(data: dictionary)))
+                } else {
+                    // previously completion was never called here
+                    completion(.failure(NSError(domain: "Invalid JSON format", code: httpResponse.statusCode, userInfo: nil)))
                 }
-                if let responseString = String(data: responseData, encoding: .utf8) {
-                }
-                do {
-                    let decoder = JSONDecoder()
-                    if let dictionary = try JSONSerialization.jsonObject(with: responseData, options: []) as? [String: Any] {
-                        let dataResult =  parseDataToRemoteProcessingModel(data: dictionary);
-                        completion(BaseResult.success(dataResult))
-                    } else {
-                    }
-                    
-                    
-                } catch {
-                    completion(BaseResult.failure(error))
-                }
-            }else{
-                completion(BaseResult.failure(NSError(domain: "Invalid Key", code: 0, userInfo: nil)))
+            } catch {
+                completion(.failure(error))
             }
         }
-        
+
         task.resume()
     }
-    
     
     func setDelegate(delegate: RemoteProcessingDelegate?) {
         self.delegate = delegate

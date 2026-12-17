@@ -523,14 +523,18 @@ public class ScanPassport :UIViewController, CameraSetupDelegate , RemoteProcess
                 switch result {
                 case .success(let model):
                     self.onMessageReceived(eventName: model?.destinationEndpoint ?? "",remoteProcessingModel: model!)
-                case .failure(_):
-                    self.start = true;
-                    self.onMessageReceived(eventName: HubConnectionTargets.ON_ERROR ,remoteProcessingModel: RemoteProcessingModel(
-                        destinationEndpoint: HubConnectionTargets.ON_ERROR,
-                        response: "",
-                        error: "",
-                        success: false
-                    ))
+                case .failure(let error):
+                       // {"ImageUrl": "<url>"} when the server failed and the image was uploaded, otherwise ""
+                       let response = (error as NSError).userInfo[RemoteProcessing.imageUrlResponseKey] as? String ?? ""
+                       self.start = true
+                       self.onMessageReceived(
+                           eventName: HubConnectionTargets.ON_ERROR,
+                           remoteProcessingModel: RemoteProcessingModel(
+                               destinationEndpoint: HubConnectionTargets.ON_ERROR,
+                               response: response,
+                               error: EventsErrorMessages.OnErrorMessage,
+                               success: false
+                           ))
                 }
             })
     }
@@ -542,52 +546,78 @@ public class ScanPassport :UIViewController, CameraSetupDelegate , RemoteProcess
             self.sendingFlagsMotion.removeAll()
             self.sendingFlagsZoom.removeAll()
             if eventName == HubConnectionTargets.ON_COMPLETE {
-               
-                let passportExtractedModel = PassportExtractedModel.fromJsonString(responseString:remoteProcessingModel.response!,transformedProperties: [:]);
-                self.passportResponseModel = PassportResponseModel(
+
+                // Shared retry helper
+                func retry(_ message: String) {
+                    self.retryCount = self.retryCount + 1
+                    remoteProcessingModel.error = message
+                    self.scanPassportDelegate?.onRetry(dataModel: remoteProcessingModel)
+                    self.start = true
+                }
+
+                // 1. Missing response → retry instead of crashing on `response!`
+                guard let responseString = remoteProcessingModel.response,
+                      !responseString.isEmpty else {
+                    retry(EventsErrorMessages.OnRetryCardMessage)
+                    return
+                }
+
+                // 2. Parsing failed → retry
+                //    (if fromJsonString throws, write: try? PassportExtractedModel.fromJsonString(...))
+                guard let passportExtractedModel = PassportExtractedModel.fromJsonString(
+                        responseString: responseString,
+                        transformedProperties: [:]) else {
+                    retry(EventsErrorMessages.OnRetryCardMessage)
+                    return
+                }
+
+                let responseModel = PassportResponseModel(
                     destinationEndpoint: remoteProcessingModel.destinationEndpoint,
                     passportExtractedModel: passportExtractedModel,
                     error: remoteProcessingModel.error,
                     success: remoteProcessingModel.success
                 )
-                
-                let expired: Bool = (self.passportResponseModel?
-                    .passportExtractedModel?
+                self.passportResponseModel = responseModel
+
+                let expired = (passportExtractedModel
                     .identificationDocumentCapture?
                     .IsExpired as? Bool) ?? false
-                
-                
-                if(expired){
-                    self.retryCount = self.retryCount + 1;
-                    remoteProcessingModel.error = EventsErrorMessages.OnExpiredPassportMessage
-                    self.scanPassportDelegate?.onRetry(dataModel:remoteProcessingModel )
-                    self.start = true
-                }else{
-                    
-                    if passportExtractedModel?.mrzVizChecked == true && passportExtractedModel?.mrzVizMismatch == true {
-                        self.retryCount = self.retryCount + 1;
-                        remoteProcessingModel.error = EventsErrorMessages.OnPassportMrzMismatchMessage
-                        self.scanPassportDelegate?.onRetry(dataModel:remoteProcessingModel )
-                        self.start = true
-                    }else{
-                        self.start = false
-                        if(self.language == Language.NON){
-                            self.scanPassportDelegate?.onComplete(dataModel:self.passportResponseModel! )
-                        }else{
-                            let transformed = LanguageTransformation(apiKey: self.apiKey,languageTransformationDelegate: self)
-                            transformed.languageTransformation(
-                                langauge: self.language,
-                                transformationModel: preparePropertiesToTranslate(language: self.language, properties: passportExtractedModel?.outputProperties)
-                            )
-                        }
-                    }
-                    
-                    
-                   
-                    
+
+                if expired {
+                    retry(EventsErrorMessages.OnExpiredPassportMessage)
+                    return
                 }
-               
-            } else if eventName == HubConnectionTargets.ON_RETRY{
+
+                if passportExtractedModel.mrzVizChecked == true &&
+                   passportExtractedModel.mrzVizMismatch == true {
+                    retry(EventsErrorMessages.OnPassportMrzMismatchMessage)
+                    return
+                }
+
+                self.start = false
+
+                if self.language == Language.NON {
+                    // No force-unwrap of self.passportResponseModel anymore
+                    self.scanPassportDelegate?.onComplete(dataModel: responseModel)
+                } else {
+                    // 3. No properties to translate → retry
+                    guard let outputProperties = passportExtractedModel.outputProperties else {
+                        retry(EventsErrorMessages.OnRetryCardMessage)
+                        return
+                    }
+                    let transformed = LanguageTransformation(
+                        apiKey: self.apiKey,
+                        languageTransformationDelegate: self
+                    )
+                    transformed.languageTransformation(
+                        langauge: self.language,
+                        transformationModel: preparePropertiesToTranslate(
+                            language: self.language,
+                            properties: outputProperties
+                        )
+                    )
+                }
+            }else if eventName == HubConnectionTargets.ON_RETRY{
                 self.retryCount = self.retryCount + 1;
                 remoteProcessingModel.error = EventsErrorMessages.OnRetryCardMessage
                 self.scanPassportDelegate?.onRetry(dataModel:remoteProcessingModel )
