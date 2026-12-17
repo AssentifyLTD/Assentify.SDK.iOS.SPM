@@ -76,7 +76,7 @@ public class AssentifySdk {
     
  
     func startInitializeCheck() {
-
+        ApiKeyObject.shared.set(self.apiKey)
         let currentContentHash = ContentHashObject.shared.get(
             instanceHash: configModel!.instanceHash
         ) ?? initContentHash ?? ""
