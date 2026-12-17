@@ -554,6 +554,7 @@ struct FaceMatchUIKitView: UIViewControllerRepresentable {
             }
 
             faceVC = vc
+            faceVC!.activeLivenessTimeoutMs = 180_000
             addChild(vc)
             view.addSubview(vc.view)
 
