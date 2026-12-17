@@ -85,9 +85,30 @@ public class FaceMatch: UIViewController, CameraSetupDelegate, RemoteProcessingD
     /// Delayed callbacks from an older session compare against it and bail out.
     private var liveSessionId = 0
 
-    // MARK: - Active liveness timeout (30 s)
+    // MARK: - Active liveness timeout (default 60 s)
 
-    private let activeLivenessTimeout: TimeInterval = 30.0
+    /// Default active liveness timeout in milliseconds (30 s).
+    public static let defaultActiveLivenessTimeoutMs: Int = 60_000
+
+    /// Active liveness timeout in milliseconds (same unit as Android).
+    /// Values <= 0 fall back to `defaultActiveLivenessTimeoutMs`.
+    /// Takes effect the next time the timeout is started.
+    public var activeLivenessTimeoutMs: Int = FaceMatch.defaultActiveLivenessTimeoutMs {
+        didSet {
+            if activeLivenessTimeoutMs <= 0 {
+                activeLivenessTimeoutMs = FaceMatch.defaultActiveLivenessTimeoutMs
+            }
+        }
+    }
+
+    public func setActiveLivenessTimeoutMs(_ timeoutMs: Int) {
+        self.activeLivenessTimeoutMs = timeoutMs
+    }
+
+    public func getActiveLivenessTimeoutMs() -> Int {
+        return self.activeLivenessTimeoutMs
+    }
+
     /// Pending timeout. Only read/written on the main thread.
     private var activeLivenessTimeoutWorkItem: DispatchWorkItem?
     private var activeLivenessTimeoutArmed = false
@@ -254,8 +275,9 @@ public class FaceMatch: UIViewController, CameraSetupDelegate, RemoteProcessingD
             }
         }
 
-        // Arm the 30 s timeout on the first frame of an active liveness session
+        // Arm the timeout on the first frame of an active liveness session
         // (from the beginning, or after the switch to active liveness).
+        // Once armed it keeps running until it fires, all moves are done, or the session stops.
         runOnMain {
             if self.isActiveLivenessRunning(),
                !self.activeLivenessTimeoutArmed,
@@ -427,9 +449,10 @@ public class FaceMatch: UIViewController, CameraSetupDelegate, RemoteProcessingD
                     self.faceEvent = faceEvent
                     guard self.isActiveLivenessConfigured() else { return }
 
-                    // FIX: capture whenever the face is frontal (before, between and
-                    // after the moves), not only inside the short canCheckLive window.
+                    // Capture the selfie only while active liveness is running
+                    // (before and between the moves), same as Android.
                     if self.performPassiveLivenessFaceChanged == true,
+                       !self.areAllEventsDone(),
                        faceEvent == FaceEvents.GOOD,
                        self.hasFace(),
                        self.isRectFInsideTheScreen {
@@ -548,6 +571,7 @@ public class FaceMatch: UIViewController, CameraSetupDelegate, RemoteProcessingD
             guard let copy = copyPixelBuffer(pixelBuffer) else { return }
             DispatchQueue.main.async {
                 guard session == self.liveSessionId else { return } // stale session
+                guard !self.areAllEventsDone() else { return }       // moves already finished
                 self.imageDuringActiveLiveness = copy
             }
         }
@@ -768,7 +792,8 @@ public class FaceMatch: UIViewController, CameraSetupDelegate, RemoteProcessingD
 
         self.fillCompletionMap()
 
-        // Active liveness just switched on: a fresh 30 s timeout is armed on the next frame.
+        // Active liveness just switched on: drop any old timeout so a fresh one
+        // (activeLivenessTimeoutMs) is armed on the next frame.
         self.cancelActiveLivenessTimeout()
     }
 
@@ -894,8 +919,9 @@ public class FaceMatch: UIViewController, CameraSetupDelegate, RemoteProcessingD
         self.successLiveView = nil
         self.errorLiveView = self.guide.showErrorLiveCheck(view: self.view)
 
-        // Wrong move: give the user a fresh 30 s
-        if !self.timeoutUploadInFlight {
+        // Wrong move: start the timeout if it is not running yet,
+        // but never restart it. When it expires -> deliverTimeoutRetry(...).
+        if !self.activeLivenessTimeoutArmed && !self.timeoutUploadInFlight {
             self.startActiveLivenessTimeout()
         }
 
@@ -943,7 +969,10 @@ public class FaceMatch: UIViewController, CameraSetupDelegate, RemoteProcessingD
         }
     }
 
-    // MARK: - Active liveness timeout (30 s) -> upload last face -> onRetry(ImageUrl)
+    // MARK: - Active liveness timeout (activeLivenessTimeoutMs, default 30 s)
+    // -> upload last face -> onRetry(ImageUrl)
+    // The timeout is started once per active liveness session and is NOT
+    // restarted by wrong moves (showErrorLiveCheck).
 
     private func isActiveLivenessRunning() -> Bool {
         return !self.isManual
@@ -952,15 +981,18 @@ public class FaceMatch: UIViewController, CameraSetupDelegate, RemoteProcessingD
             && !self.areAllEventsDone()
     }
 
-    /// Main thread only. (Re)starts the 30 s countdown from zero.
+    /// Main thread only. Starts the countdown (activeLivenessTimeoutMs).
     private func startActiveLivenessTimeout() {
         activeLivenessTimeoutWorkItem?.cancel()
+        let timeoutMs = self.activeLivenessTimeoutMs > 0
+            ? self.activeLivenessTimeoutMs
+            : FaceMatch.defaultActiveLivenessTimeoutMs
         let item = DispatchWorkItem { [weak self] in
             self?.onActiveLivenessTimeout()
         }
         activeLivenessTimeoutWorkItem = item
         activeLivenessTimeoutArmed = true
-        DispatchQueue.main.asyncAfter(deadline: .now() + activeLivenessTimeout, execute: item)
+        DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(timeoutMs), execute: item)
     }
 
     /// Main thread only.
@@ -970,11 +1002,11 @@ public class FaceMatch: UIViewController, CameraSetupDelegate, RemoteProcessingD
         activeLivenessTimeoutArmed = false
     }
 
-    /// Runs on the main thread after 30 s of unfinished active liveness.
+    /// Runs on the main thread after activeLivenessTimeoutMs of unfinished active liveness.
     private func onActiveLivenessTimeout() {
         activeLivenessTimeoutWorkItem = nil
+        activeLivenessTimeoutArmed = false
         guard self.isActiveLivenessRunning(), !self.timeoutUploadInFlight else {
-            activeLivenessTimeoutArmed = false
             return
         }
         self.timeoutUploadInFlight = true
