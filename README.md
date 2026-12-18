@@ -65,6 +65,9 @@ AssentifySdk pulls in the following packages automatically via SPM:
 
 ## Versions
 
+***1.0.0-Beta.46***
+1. *Improvements*
+
 ***1.0.0-Beta.45***
 1. *Improvements*
 
