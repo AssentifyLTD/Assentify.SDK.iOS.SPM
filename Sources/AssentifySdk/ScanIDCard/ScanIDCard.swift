@@ -82,18 +82,29 @@ public class ScanIDCard :UIViewController, CameraSetupDelegate , RemoteProcessin
     private static let CLASSIFY_MAX_MS = 6000
 
     // ---- the civil extract (lebanese-civil-extract / -old): no card liveness, its QR code is read and sent ----
-    // (was ScanQr). The classifier sees the sheet -> the QR drawing + "move closer to the QR code" -> the first QR read
-    // is sent (starQrProcessing) with the WHOLE sheet's photo (the frame the classifier recognised).
+    // (was ScanQr). The classifier sees the sheet EXTRACT_CONFIRM_HITS times in a row -> the QR drawing + "move closer
+    // to the QR code" -> the first QR read is sent (starQrProcessing) with the WHOLE sheet's photo (the frame the
+    // classifier confirmed it on). No QR for EXTRACT_EXIT_AFTER_MS while the classifier keeps seeing another document:
+    // it was not the extract, the side goes back to the card flow.
     private static let KIND_CIVIL_EXTRACT = "lb_civil_extract"
-    private static let CLASSIFY_QR_MIN_CONF: Float = 0.50          // the extract, its outline found by the finder
+    private static let CLASSIFY_QR_MIN_CONF: Float = 0.85          // the extract WITH a card outline / card box: a card is
+                                                                    // the likelier answer there, so a high bar (was 0.50)
     private static let CLASSIFY_QR_NO_CARD_CONF: Float = 0.70      // the extract without an outline (a sheet of paper)
     private static let CLASSIFY_NO_CARD_EVERY_MS = 300              // no outline in view: classify at most this often
+    private static let EXTRACT_CONFIRM_HITS = 3                     // classifications in a row that must say "extract"
+    private static let EXTRACT_EXIT_AFTER_MS = 8000                 // QR mode, no QR read for this long ...
+    private static let EXTRACT_EXIT_CONF: Float = 0.60              // ... and another document seen at this confidence ...
+    private static let EXTRACT_EXIT_HITS = 3                        // ... this many times in a row: back to the card flow
     private var lastNoCardClassifyAt = 0
+    private var extractHits = 0                                     // classifications in a row that said "extract"
+    private var qrModeAt = 0                                        // when the QR mode started
+    private var lastQrExitClassifyAt = 0
+    private var notExtractHits = 0                                  // QR mode: classifications in a row of another document
     private var qrMode = false                                      // this side is the civil extract: read its QR
     private var qrLayoutShown = false                               // the QR drawing is shown: the guide is removed
     private var qrLayoutView: UIView?                               // main thread: the QR drawing on screen, or nil
     private var sheetPhoto: Data?                                   // the WHOLE extract, from the frame the classifier
-                                                                    // recognised (before the person moves in on the QR)
+                                                                    // confirmed (before the person moves in on the QR)
 
     // ---- finder ----
     private var finder: Finder?
@@ -295,7 +306,7 @@ public class ScanIDCard :UIViewController, CameraSetupDelegate , RemoteProcessin
             for item in self.configModel!.stepDefinitions {
                 if let stepIdInt = self.stepId, stepIdInt == item.stepId {
                     if activeDocumentLiveness == nil {
-                        activeDocumentLiveness = item.customization.activeDocumentLiveness
+                         activeDocumentLiveness = item.customization.activeDocumentLiveness
                     }
                     if performLivenessDocument == nil {
                        performLivenessDocument = item.customization.documentLiveness
@@ -445,6 +456,11 @@ public class ScanIDCard :UIViewController, CameraSetupDelegate , RemoteProcessin
             // document liveness off: no card liveness, but the civil extract is still recognised and its QR read.
             // Looked for now and then while the old capture runs as before (nothing is held back for it).
             lookForExtract(pixelBuffer)
+            if extractHits > 0 && !qrMode {
+                // an extract is being confirmed: the old capture must not send the sheet as a card meanwhile
+                showGuide(color: environmentalConditions!.HoldHandColor, notTransmitting: start, inTilt: false)
+                return
+            }
         }
         if qrMode {                                                 // the civil extract: read its QR code
             processQr(pixelBuffer)
@@ -1005,7 +1021,7 @@ public class ScanIDCard :UIViewController, CameraSetupDelegate , RemoteProcessin
     /// The classifier on frames with a card in view. The FIRST frame whose top class is one of the four supported cards
     /// (civil ID front / back, driving licence, residence permit) decides, at any confidence above CLASSIFY_MIN_CONF
     /// ("back" needs CLASSIFY_BACK_MIN_CONF). Nothing supported within CLASSIFY_MAX_MS of the first card seen: no local
-    /// liveness (the capture as before).
+    /// liveness (the capture as before). The civil extract needs EXTRACT_CONFIRM_HITS classifications in a row.
     private func decideKind(_ pb: CVPixelBuffer) {
         let landscape = CVPixelBufferGetWidth(pb) > CVPixelBufferGetHeight(pb)
         guard let upright = CardLivenessVision.analysisFrame(pb, longEdge: ANALYSIS_LONG_EDGE, rotateClockwise: landscape),
@@ -1033,10 +1049,17 @@ public class ScanIDCard :UIViewController, CameraSetupDelegate , RemoteProcessin
 
         let kind = DocumentClassifier.kindFor(r.label)
 
-        // the civil extract: no liveness, read its QR code instead
-        if kind == ScanIDCard.KIND_CIVIL_EXTRACT
-            && r.confidence >= (card ? ScanIDCard.CLASSIFY_QR_MIN_CONF : ScanIDCard.CLASSIFY_QR_NO_CARD_CONF) {
-            enterQrMode("\(r)" + (card ? "" : " (no card outline)"), pb)
+        // the civil extract: no liveness, read its QR code instead. A card outline makes a card the likelier answer, so
+        // the bar is higher there; and it must be seen EXTRACT_CONFIRM_HITS times in a row, never on one frame.
+        let isExtract = kind == ScanIDCard.KIND_CIVIL_EXTRACT
+            && r.confidence >= (card ? ScanIDCard.CLASSIFY_QR_MIN_CONF : ScanIDCard.CLASSIFY_QR_NO_CARD_CONF)
+        if extractConfirmed(isExtract) {
+            enterQrMode("\(r) x\(extractHits)" + (card ? "" : " (no card outline)"), pb)
+            return
+        }
+        if isExtract {                                              // not confirmed yet: no card decision on this frame
+            log("classifier: \(r) civil extract? \(extractHits)/\(ScanIDCard.EXTRACT_CONFIRM_HITS)"
+                + (card ? "" : " (no card outline)"))
             return
         }
         if !card { return }                                         // without an outline only the extract is decided
@@ -1058,6 +1081,13 @@ public class ScanIDCard :UIViewController, CameraSetupDelegate , RemoteProcessin
         // otherwise: keep trying on the next frame
     }
 
+    /// Counts the classifications in a row that said "civil extract" (any other answer starts again from 0).
+    /// true once EXTRACT_CONFIRM_HITS are reached.
+    private func extractConfirmed(_ isExtract: Bool) -> Bool {
+        extractHits = isExtract ? extractHits + 1 : 0
+        return extractHits >= ScanIDCard.EXTRACT_CONFIRM_HITS
+    }
+
     /// The document classifier, once (classifierFailed: not again).
     private func loadClassifier() {
         if docClassifier != nil || classifierFailed { return }
@@ -1070,7 +1100,8 @@ public class ScanIDCard :UIViewController, CameraSetupDelegate , RemoteProcessin
     }
 
     /// Document liveness OFF: only the civil extract is looked for (every CLASSIFY_NO_CARD_EVERY_MS, with or without a
-    /// card box, the same confidence bars as with the liveness on). Found: its QR mode, as with the liveness on.
+    /// card box, the same confidence bars and the same EXTRACT_CONFIRM_HITS as with the liveness on). Confirmed: its QR
+    /// mode, as with the liveness on. While it is being confirmed the old capture waits (didCaptureCVPixelBuffer).
     /// Anything else changes nothing: the old capture goes on as before.
     private func lookForExtract(_ pb: CVPixelBuffer) {
         let now = nowMs()
@@ -1085,9 +1116,12 @@ public class ScanIDCard :UIViewController, CameraSetupDelegate , RemoteProcessin
         let card = result?.inferences.contains {
             $0.className == "card" && environmentalConditions!.isPredictionValid(confidence: $0.confidence)
         } ?? false
-        if DocumentClassifier.kindFor(r.label) == ScanIDCard.KIND_CIVIL_EXTRACT
-            && r.confidence >= (card ? ScanIDCard.CLASSIFY_QR_MIN_CONF : ScanIDCard.CLASSIFY_QR_NO_CARD_CONF) {
-            enterQrMode("\(r) (document liveness off" + (card ? "" : ", no card box") + ")", pb)
+        let isExtract = DocumentClassifier.kindFor(r.label) == ScanIDCard.KIND_CIVIL_EXTRACT
+            && r.confidence >= (card ? ScanIDCard.CLASSIFY_QR_MIN_CONF : ScanIDCard.CLASSIFY_QR_NO_CARD_CONF)
+        if extractConfirmed(isExtract) {
+            enterQrMode("\(r) x\(extractHits) (document liveness off" + (card ? "" : ", no card box") + ")", pb)
+        } else if isExtract {
+            log("classifier: \(r) civil extract? \(extractHits)/\(ScanIDCard.EXTRACT_CONFIRM_HITS) (document liveness off)")
         }
     }
 
@@ -1107,6 +1141,10 @@ public class ScanIDCard :UIViewController, CameraSetupDelegate , RemoteProcessin
         backShownLayout = false
         classifyStart = 0
         lastNoCardClassifyAt = 0
+        extractHits = 0
+        notExtractHits = 0
+        qrModeAt = 0
+        lastQrExitClassifyAt = 0
         if qrMode || qrLayoutShown {                                // the extract's QR step ends with the side
             qrMode = false
             hideQrLayout()
@@ -1118,14 +1156,18 @@ public class ScanIDCard :UIViewController, CameraSetupDelegate , RemoteProcessin
     // The civil extract: its QR code (was ScanQr)
     // =============================================================================================
 
-    /// The classifier saw the civil extract: no card liveness; the QR drawing and its instruction until a QR is read.
-    /// The frame it was recognised on shows the WHOLE sheet (the person has not moved in on the code yet): it is kept
-    /// and sent with the QR's text, instead of the close-up the QR is read on.
+    /// The classifier confirmed the civil extract: no card liveness; the QR drawing and its instruction until a QR is
+    /// read. The frame it was confirmed on shows the WHOLE sheet (the person has not moved in on the code yet): it is
+    /// kept and sent with the QR's text, instead of the close-up the QR is read on.
     private func enterQrMode(_ why: String, _ wholeSheet: CVPixelBuffer) {
         sheetPhoto = convertPixelToDataImage(pixelBuffer: wholeSheet)   // copied now: the camera reuses its buffer
         livenessKind = nil
         kindDecided = true
         qrMode = true
+        qrModeAt = nowMs()
+        notExtractHits = 0
+        lastQrExitClassifyAt = 0
+        extractHits = 0
         print("IdLiveness: card: \(why) -> civil extract: read its QR code (no local liveness)")
         showQrLayout()
         hint(.scanQr)                                               // "move closer to the QR code"
@@ -1133,11 +1175,15 @@ public class ScanIDCard :UIViewController, CameraSetupDelegate , RemoteProcessin
 
     /// One frame of the civil extract: the QR read on the whole frame (as ScanQr did), here on the camera thread, so a
     /// frame is read at most once and the buffer is still valid. The first QR found is sent (starQrProcessing).
+    /// No QR for a long time while another document is seen: back to the card flow (checkQrExit).
     private func processQr(_ pb: CVPixelBuffer) {
         showGuide(color: environmentalConditions!.HoldHandColor, notTransmitting: start, inTilt: qrLayoutShown)
         if !start { return }
         hint(.scanQr)                                               // (sent once; hint() skips repeats)
-        guard let text = ScanIDCard.readQr(pb) else { return }
+        guard let text = ScanIDCard.readQr(pb) else {
+            checkQrExit(pb)
+            return
+        }
         start = false
         sentKind = nil                                              // not an ID side: no ID number check
         hideQrLayout()
@@ -1157,7 +1203,7 @@ public class ScanIDCard :UIViewController, CameraSetupDelegate , RemoteProcessin
             appConfiguration: self.configModel!,
             templatesByCountry: self.selectedTemplates,
             connectionId: "ConnectionId",
-            stepIdString: String(self.stepId!),
+            stepIdString: self.stepId.map { String($0) } ?? "",     // was String(self.stepId!): nil with supporting documents
             metadata: text,
             isManualCapture: false,
             isAutoCapture: true,
@@ -1176,6 +1222,28 @@ public class ScanIDCard :UIViewController, CameraSetupDelegate , RemoteProcessin
                     success: false))
             }
         }
+    }
+
+    /// QR mode with no QR read for EXTRACT_EXIT_AFTER_MS: the classifier looks again (every CLASSIFY_NO_CARD_EVERY_MS).
+    /// Another document at EXTRACT_EXIT_CONF, EXTRACT_EXIT_HITS times in a row: it was not the extract. The QR step ends
+    /// and this side starts again on the card flow (the classifier decides again, the old capture / liveness as before).
+    private func checkQrExit(_ pb: CVPixelBuffer) {
+        let now = nowMs()
+        if qrModeAt == 0 || now - qrModeAt < ScanIDCard.EXTRACT_EXIT_AFTER_MS { return }
+        if now - lastQrExitClassifyAt < ScanIDCard.CLASSIFY_NO_CARD_EVERY_MS { return }
+        lastQrExitClassifyAt = now
+        guard let classifier = docClassifier else { return }
+        let landscape = CVPixelBufferGetWidth(pb) > CVPixelBufferGetHeight(pb)
+        guard let upright = CardLivenessVision.analysisFrame(pb, longEdge: ANALYSIS_LONG_EDGE, rotateClockwise: landscape),
+              let r = try? classifier.classify(upright) else { return }
+        let other = DocumentClassifier.kindFor(r.label) != ScanIDCard.KIND_CIVIL_EXTRACT
+            && r.confidence >= ScanIDCard.EXTRACT_EXIT_CONF
+        notExtractHits = other ? notExtractHits + 1 : 0
+        log("civil extract: no QR after \(now - qrModeAt) ms, classifier \(r) other=\(other) \(notExtractHits)/\(ScanIDCard.EXTRACT_EXIT_HITS)")
+        if notExtractHits < ScanIDCard.EXTRACT_EXIT_HITS { return }
+        print("IdLiveness: civil extract: no QR after \(now - qrModeAt) ms and the classifier sees \(r): not the extract -> card flow")
+        resetKind()                                                 // qrMode off, the QR drawing removed, decide again
+        hint(.placeCard)
     }
 
     /// The first QR code's text in this frame (Vision, as ScanQr did), or nil.
@@ -2352,7 +2420,7 @@ public class ScanIDCard :UIViewController, CameraSetupDelegate , RemoteProcessin
 
     private func interrupt() {
         if qrLayoutShown { hideQrLayout() }
-        if qrMode { pendingReset = true }                           // the extract starts again after the background
+        if qrMode || extractHits > 0 { pendingReset = true }        // the extract starts again after the background
         if cfg == nil { return }
         setTorch(false)
         hideTiltLayouts()
