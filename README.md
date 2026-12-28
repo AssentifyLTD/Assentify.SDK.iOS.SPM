@@ -4,12 +4,10 @@
 [![License](https://img.shields.io/cocoapods/l/AssentifySdk.svg?style=flat)](https://cocoapods.org/pods/AssentifySdk)
 [![Platform](https://img.shields.io/cocoapods/p/AssentifySdk.svg?style=flat)](https://cocoapods.org/pods/AssentifySdk)
 
-## Example
 
-[To run the example project](https://github.com/AssentifyLTD/Assentify.IOS.Demo)
 
 ## Documentation 
-[Assentify Sdk Documentation](https://drive.google.com/file/d/1nd_KjBy-9NXs0-ub2YCb4YTlJW650Po3/view?usp=sharing)
+[Assentify Sdk Documentation](https://drive.google.com/drive/folders/1kqWIFawmuykggD5oJR9gp_sYwXGCHZVv)
 
 ## Requirements
 
@@ -36,7 +34,7 @@ Add the following to your `Package.swift` dependencies:
 
 ```swift
 dependencies: [
-    .package(url: "https://github.com/AssentifyLTD/Assentify.SDK.iOS.SPM.git", from: "1.0.0-Beta.47")
+    .package(url: "https://github.com/AssentifyLTD/Assentify.SDK.iOS.SPM.git", from: "TAG")
 ]
 ```
 
@@ -64,6 +62,10 @@ AssentifySdk pulls in the following packages automatically via SPM:
 - [TensorFlowLiteSwift](https://github.com/kewlbear/TensorFlowLiteSwift)
 
 ## Versions
+
+# Assentify SDK 1.0.0
+We are pleased to announce the release of **Assentify SDK 1.0.0**, which combines the SDK's established features with a series of new enhancements.
+
 
 ***1.0.0-Beta.47***
 1. *Context Aware Step Improvements*
